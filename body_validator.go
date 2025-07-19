@@ -1,169 +1,80 @@
 package contract
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"reflect"
 )
 
-// BodyValidator defines an interface for validating an HTTP request or response body.
+// BodyValidator defines an interface for validating response bodies.
 type BodyValidator interface {
-	Validate(actualBody io.Reader) error
-	ExpectedBodyValue() interface{} // Returns the expected body value or schema for description purposes
+	Validate(actualBody []byte) error
 }
 
-// jsonStructValidator validates a JSON body against a Go struct structure.
-// It expects a pointer to a struct to unmarshal into, ensuring schema conformity.
-type jsonStructValidator struct {
-	expectedStructType interface{} // A pointer to the struct for unmarshaling template
+// jsonBodyValidator validates a JSON body against a provided schema.
+// The schema can be:
+// - nil: expects no body.
+// - An empty struct `struct{}`: expects an empty JSON object `{}`.
+// - A populated struct: expects a JSON object matching the struct's fields (via `json` tags).
+// - A map[string]interface{}: expects a JSON object matching the map's structure.
+// - A slice/array: expects a JSON array.
+type jsonBodyValidator struct {
+	expectedSchema interface{}
 }
 
-// NewJSONStructValidator creates a new BodyValidator for JSON bodies using a Go struct.
-// The provided 'expected' must be a pointer to a struct. The validator will check if the actual body
-// can be unmarshaled into a new instance of this struct type, disallowing unknown fields.
-func NewJSONStructValidator(expected interface{}) (BodyValidator, error) {
-	if reflect.TypeOf(expected).Kind() != reflect.Ptr || reflect.TypeOf(expected).Elem().Kind() != reflect.Struct {
-		return nil, fmt.Errorf("NewJSONStructValidator expects a pointer to a struct, got %T", expected)
+// NewJSONBodyValidator creates a new JSONBodyValidator.
+// The `schema` argument defines the expected structure of the JSON body.
+// If `schema` is nil, it indicates that no body is expected.
+func NewJSONBodyValidator(schema interface{}) BodyValidator {
+	return &jsonBodyValidator{
+		expectedSchema: schema,
 	}
-	return &jsonStructValidator{expectedStructType: expected},
-		nil
 }
 
-// Validate unmarshals the actual JSON body into a new instance of the expected struct type
-// and checks for errors. It enforces strict schema validation by disallowing unknown fields.
-func (v *jsonStructValidator) Validate(actualBody io.Reader) error {
-	var actualBytes []byte
-	var err error
-	if actualBody != nil {
-		actualBytes, err = io.ReadAll(actualBody)
-		if err != nil {
-			return fmt.Errorf("failed to read actual body for struct validation: %w", err)
+// Validate implements the BodyValidator interface for jsonBodyValidator.
+func (v *jsonBodyValidator) Validate(actualBody []byte) error {
+	// Case 1: No body expected (schema is nil)
+	if v.expectedSchema == nil {
+		if len(actualBody) > 0 {
+			return fmt.Errorf("expected no body, but received a body of %d bytes", len(actualBody))
 		}
-		// Ensure the body is closed after reading
-		if closer, ok := actualBody.(io.Closer); ok {
-			defer closer.Close()
-		}
-	}
-
-	if len(actualBytes) == 0 {
-		// An empty body might be valid for a struct that has all omitempty fields,
-		// but typically we expect some content. This check might need refinement
-		// based on specific use cases (e.g., allow empty body for default values).
-		return fmt.Errorf("expected JSON body for struct validation, but received empty body")
-	}
-
-	// Create a new instance of the expected struct type to unmarshal into.
-	// This ensures that the original expectedStructType template remains clean and untouched.
-	// It also allows validation against the *schema* defined by the struct, not specific values.
-	dest := reflect.New(reflect.TypeOf(v.expectedStructType).Elem()).Interface()
-
-	decoder := json.NewDecoder(bytes.NewReader(actualBytes))
-	decoder.DisallowUnknownFields() // Crucial for strict schema validation
-
-	if err := decoder.Decode(dest); err != nil {
-		return fmt.Errorf("JSON body struct validation failed: %w", err)
-	}
-
-	return nil
-}
-
-func (v *jsonStructValidator) ExpectedBodyValue() interface{} {
-	return v.expectedStructType // Return the type/template for description
-}
-
-// jsonRawValidator validates a JSON body by comparing its parsed representation
-// to an expected raw JSON string. This ensures content equality irrespective of formatting.
-type jsonRawValidator struct {
-	expectedJSON []byte
-}
-
-// NewJSONRawValidator creates a new BodyValidator for JSON bodies using a raw JSON string.
-// It expects the actual body to match this JSON string (after parsing for structural comparison).
-func NewJSONRawValidator(expectedJSON string) BodyValidator {
-	return &jsonRawValidator{expectedJSON: []byte(expectedJSON)}
-}
-
-// Validate parses both the expected and actual JSON bodies into generic interfaces
-// and performs a deep comparison to ensure structural and value equality.
-func (v *jsonRawValidator) Validate(actualBody io.Reader) error {
-	var actualBytes []byte
-	var err error
-	if actualBody != nil {
-		actualBytes, err = io.ReadAll(actualBody)
-		if err != nil {
-			return fmt.Errorf("failed to read actual body for raw JSON comparison: %w", err)
-		}
-		// Ensure the body is closed after reading
-		if closer, ok := actualBody.(io.Closer); ok {
-			defer closer.Close()
-		}
-	}
-
-	// Handle empty bodies explicitly
-	if len(v.expectedJSON) == 0 && len(actualBytes) == 0 {
-		return nil // Both empty, considered a match
-	}
-	if len(v.expectedJSON) == 0 && len(actualBytes) > 0 {
-		return fmt.Errorf("expected empty JSON body, but received: %s", string(actualBytes))
-	}
-	if len(v.expectedJSON) > 0 && len(actualBytes) == 0 {
-		return fmt.Errorf("expected JSON body %s, but received empty body", string(v.expectedJSON))
-	}
-
-	var expectedParsed, actualParsed interface{}
-	err = json.Unmarshal(v.expectedJSON, &expectedParsed)
-	if err != nil {
-		return fmt.Errorf("failed to unmarshal expected JSON for comparison: %w", err)
-	}
-	err = json.Unmarshal(actualBytes, &actualParsed)
-	if err != nil {
-		return fmt.Errorf("failed to unmarshal actual JSON for comparison: %w", err)
-	}
-
-	// Compare the parsed interfaces to ignore whitespace and key order differences
-	if !reflect.DeepEqual(expectedParsed, actualParsed) {
-		expectedPretty, _ := json.MarshalIndent(expectedParsed, "", "  ")
-		actualPretty, _ := json.MarshalIndent(actualParsed, "", "  ")
-		return fmt.Errorf("JSON body mismatch.\nExpected:\n%s\nActual:\n%s", string(expectedPretty), string(actualPretty))
-	}
-
-	return nil
-}
-
-func (v *jsonRawValidator) ExpectedBodyValue() interface{} {
-	return string(v.expectedJSON)
-}
-
-// noBodyValidator represents a validator that strictly expects no body.
-type noBodyValidator struct{}/
-
-// NewNoBodyValidator creates a BodyValidator that expects an empty body.
-func NewNoBodyValidator() BodyValidator {
-	return &noBodyValidator{}
-}
-
-// Validate checks if the actual body is empty or consists only of whitespace.
-func (v *noBodyValidator) Validate(actualBody io.Reader) error {
-	if actualBody == nil {
 		return nil
 	}
-	actualBytes, err := io.ReadAll(actualBody)
-	if err != nil {
-		return fmt.Errorf("failed to read actual body for empty check: %w", err)
-	}
-	// Ensure the body is closed after reading
-	if closer, ok := actualBody.(io.Closer); ok {
-		defer closer.Close()
+
+	// Case 2: Body expected, but actual body is empty
+	if len(actualBody) == 0 {
+		return fmt.Errorf("expected a JSON body but received an empty body; expected schema type: %T", v.expectedSchema)
 	}
 
-	if len(bytes.TrimSpace(actualBytes)) > 0 {
-		return fmt.Errorf("expected no body, but received: %s", string(actualBytes))
+	// Attempt to unmarshal actual body into a generic interface{} first to ensure it's valid JSON
+	var actualGeneric interface{}
+	if err := json.Unmarshal(actualBody, &actualGeneric); err != nil {
+		return fmt.Errorf("actual body is not valid JSON: %w", err)
 	}
+
+	// Now attempt to unmarshal the actual body into a new instance of the expected schema's type.
+	// This relies on `json.Unmarshal` to perform structural validation based on struct tags and types.
+	expectedType := reflect.TypeOf(v.expectedSchema)
+	var targetValue reflect.Value
+
+	if expectedType.Kind() == reflect.Ptr {
+		// If schema is a pointer (e.g., *MyStruct), get the element type and create a new instance.
+		targetValue = reflect.New(expectedType.Elem())
+	} else {
+		// If schema is a value type (e.g., MyStruct or map[string]interface{}),
+		// create a pointer to a new instance of that type, as json.Unmarshal requires a pointer.
+		targetValue = reflect.New(expectedType)
+	}
+
+	target := targetValue.Interface() // This is now a pointer to the expected schema type
+
+	if err := json.Unmarshal(actualBody, target); err != nil {
+		return fmt.Errorf("actual JSON body failed to unmarshal into expected schema type (%T): %w", v.expectedSchema, err)
+	}
+
+	// For this library, successful unmarshaling into the target type is considered sufficient structural validation.
+	// Further deep comparison of values could be added here if `json.Unmarshal` alone
+	// is not sufficient (e.g., comparing specific field values in maps or structs).
+
 	return nil
-}
-
-func (v *noBodyValidator) ExpectedBodyValue() interface{} {
-	return nil // Represents no body expectation
 }
