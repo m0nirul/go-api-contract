@@ -1,181 +1,83 @@
-package contract
+package apicontract
 
 import (
-	"io"
+	"fmt"
 	"net/http"
 	"reflect"
+	"testing"
 )
 
-// ResponseExpectation defines the expected attributes of an HTTP response.
-type ResponseExpectation struct {
-	StatusCode int
-	Headers    map[string]string
-	Body       BodyValidator // Changed to use the new BodyValidator interface
+// Expectation represents the expected characteristics of an HTTP response.
+type Expectation struct {
+	t *testing.T // For reporting errors
+
+	expectedStatus  int
+	expectedHeaders http.Header
+	expectedBody    interface{}
+
+	jsonValidator *JSONBodyValidator // The validator instance
 }
 
-// RequestExpectation defines the expected attributes of an HTTP request (for mocking or validation of outgoing requests).
-type RequestExpectation struct {
-	Method  string
-	Path    string
-	Headers map[string]string
-	Body    BodyValidator // Changed to use the new BodyValidator interface
-	Query   map[string]string
-}
-
-// NewResponseExpectation creates a new ResponseExpectation with default values.
-func NewResponseExpectation() *ResponseExpectation {
-	return &ResponseExpectation{
-		StatusCode: http.StatusOK,
-		Headers:    make(map[string]string),
-		Body:       NewNoBodyValidator(), // Default to expecting no body
-	}
-}
-
-// NewRequestExpectation creates a new RequestExpectation with default values.
-func NewRequestExpectation() *RequestExpectation {
-	return &RequestExpectation{
-		Method:  http.MethodGet,
-		Headers: make(map[string]string),
-		Body:    NewNoBodyValidator(), // Default to expecting no body
-		Query:   make(map[string]string),
+// New creates a new Expectation instance.
+func New(t *testing.T) *Expectation {
+	t.Helper()
+	return &Expectation{
+		t:               t,
+		expectedStatus:  http.StatusOK, // Default status
+		expectedHeaders: make(http.Header),
+		jsonValidator:   NewJSONBodyValidator(), // Initialize the new JSON body validator
 	}
 }
 
 // WithStatus sets the expected HTTP status code.
-func (e *ResponseExpectation) WithStatus(code int) *ResponseExpectation {
-	e.StatusCode = code
+func (e *Expectation) WithStatus(status int) *Expectation {
+	e.expectedStatus = status
 	return e
 }
 
-// WithHeader adds an expected header to the response.
-func (e *ResponseExpectation) WithHeader(key, value string) *ResponseExpectation {
-	e.Headers[key] = value
+// WithHeader sets an expected header and its value.
+func (e *Expectation) WithHeader(key, value string) *Expectation {
+	e.expectedHeaders.Set(key, value)
 	return e
 }
 
-// WithJSONBody sets the expected JSON body using a Go struct for schema validation
-// or a raw JSON string for exact content comparison.
-// If 'body' is a pointer to a struct, it will be used for schema validation (disallowing unknown fields).
-// If 'body' is a string, it will be treated as raw JSON for deep comparison.
-// It returns an error if the body cannot be handled by a suitable validator.
-func (e *ResponseExpectation) WithJSONBody(body interface{}) (*ResponseExpectation, error) {
-	var validator BodyValidator
-	var err error
-
-	switch v := body.(type) {
-	case string:
-		validator = NewJSONRawValidator(v)
-	case nil:
-		validator = NewNoBodyValidator()
-	default:
-		// Assume it's a struct (or other data structure) for schema validation if not a string/nil
-		// NewJSONStructValidator expects a pointer to a struct for reflection to work correctly.
-		if reflect.TypeOf(v).Kind() != reflect.Ptr || reflect.TypeOf(v).Elem().Kind() != reflect.Struct {
-			return e, fmt.Errorf("WithJSONBody with non-string/non-nil expects a pointer to a struct for schema validation, got %T", v)
-		}
-		validator, err = NewJSONStructValidator(v)
-		if err != nil {
-			return e, err
-		}
-	}
-	e.Body = validator
-	return e, nil
-}
-
-// WithBodyValidator sets a custom BodyValidator directly.
-func (e *ResponseExpectation) WithBodyValidator(validator BodyValidator) *ResponseExpectation {
-	e.Body = validator
+// WithJSONBody sets the expected JSON body for the response.
+// The schema can be a struct (for basic schema validation via unmarshaling)
+// or a map[string]interface{} (for exact deep comparison).
+// If schema is nil, it asserts that the actual body is empty.
+func (e *Expectation) WithJSONBody(schema interface{}) *Expectation {
+	e.expectedBody = schema
 	return e
 }
 
-// Validate compares the actual HTTP response against this expectation.
-// It returns an error if any part of the response does not match the expectation.
-func (e *ResponseExpectation) Validate(actual *http.Response) error {
-	// Always ensure the actual body is closed, as it is a resource provided by the HTTP response.
-	// This ensures no leaks, regardless of whether the validator reads it.
-	// The defer needs to be right after we get the actual response, before any potential early returns.
-	// However, the HTTP client typically handles this if the body is fully read or ignored. But for safety
-	// within the validation context, and to ensure consistent behavior for tests, we close it.
-	if actual.Body != nil && actual.Body != http.NoBody {
-		defer actual.Body.Close()
+// Assert compares the actual HTTP response against the defined expectation.
+// It reports failures using testing.T.Errorf.
+func (e *Expectation) Assert(actual *http.Response) {
+	e.t.Helper()
+
+	// Assert Status
+	if e.expectedStatus != actual.StatusCode {
+		e.t.Errorf("Status code mismatch.\nExpected: %d\nActual: %d", e.expectedStatus, actual.StatusCode)
 	}
 
-	if actual.StatusCode != e.StatusCode {
-		return &StatusMismatchError{Expected: e.StatusCode, Actual: actual.StatusCode}
-	}
-
-	for key, expectedValue := range e.Headers {
-		actualValue := actual.Header.Get(key)
-		if actualValue != expectedValue {
-			return &HeaderMismatchError{Key: key, Expected: expectedValue, Actual: actualValue}
+	// Assert Headers
+	for key, expectedValues := range e.expectedHeaders {
+		actualValues := actual.Header.Values(key)
+		if len(expectedValues) > 0 && !reflect.DeepEqual(expectedValues, actualValues) {
+			e.t.Errorf("Header '%s' mismatch.\nExpected: %v\nActual: %v", key, expectedValues, actualValues)
+		} else if len(expectedValues) == 0 && len(actualValues) > 0 {
+			e.t.Errorf("Header '%s' not expected, but received: %v", key, actualValues)
 		}
 	}
 
-	// If a body validator is set, use it. Otherwise, assume no specific body validation is required.
-	// The default NewNoBodyValidator ensures that if no body is explicitly set, an empty body is expected.
-	if e.Body != nil {
-		if err := e.Body.Validate(actual.Body); err != nil {
-			// Pass the original actual.Body reader. The validator might have read it, but the error struct
-			// might need to reference it for logging (though it's usually consumed).
-			return &BodyMismatchError{Expected: e.Body.ExpectedBodyValue(), ActualBodyReader: actual.Body, Err: err}
-		}
+	// Assert Body
+	// The jsonValidator now handles nil expected body correctly, and closes the body.
+	if err := e.jsonValidator.ValidateJSONBody(actual.Body, e.expectedBody); err != nil {
+		e.t.Errorf("JSON body validation failed: %v", err)
 	}
 
-	return nil
-}
-
-// --- Fluent API for RequestExpectation (Simplified for now) ---
-
-// WithMethod sets the expected HTTP method.
-func (e *RequestExpectation) WithMethod(method string) *RequestExpectation {
-	e.Method = method
-	return e
-}
-
-// WithPath sets the expected request path.
-func (e *RequestExpectation) WithPath(path string) *RequestExpectation {
-	e.Path = path
-	return e
-}
-
-// WithQueryParam adds an expected query parameter.
-func (e *RequestExpectation) WithQueryParam(key, value string) *RequestExpectation {
-	e.Query[key] = value
-	return e
-}
-
-// WithHeader adds an expected header to the request.
-func (e *RequestExpectation) WithHeader(key, value string) *RequestExpectation {
-	e.Headers[key] = value
-	return e
-}
-
-// WithJSONBody sets the expected JSON body for the request, using the same logic as ResponseExpectation.
-func (e *RequestExpectation) WithJSONBody(body interface{}) (*RequestExpectation, error) {
-	var validator BodyValidator
-	var err error
-
-	switch v := body.(type) {
-	case string:
-		validator = NewJSONRawValidator(v)
-	case nil:
-		validator = NewNoBodyValidator()
-	default:
-		// Assume it's a struct for schema validation
-		if reflect.TypeOf(v).Kind() != reflect.Ptr || reflect.TypeOf(v).Elem().Kind() != reflect.Struct {
-			return e, fmt.Errorf("WithJSONBody with non-string/non-nil expects a pointer to a struct for schema validation, got %T", v)
-		}
-		validator, err = NewJSONStructValidator(v)
-		if err != nil {
-			return e, err
-		}
+	// Always close the body after reading, as the validator only reads but doesn't close.
+	if actual.Body != nil {
+		actual.Body.Close()
 	}
-	e.Body = validator
-	return e, nil
-}
-
-// WithBodyValidator sets a custom BodyValidator for the request.
-func (e *RequestExpectation) WithBodyValidator(validator BodyValidator) *RequestExpectation {
-	e.Body = validator
-	return e
 }
