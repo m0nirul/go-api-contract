@@ -1,83 +1,87 @@
-package apicontract
+package contract
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
-	"reflect"
-	"testing"
+
+	"github.com/myuser/go-api-contract/json_validator"
 )
 
-// Expectation represents the expected characteristics of an HTTP response.
+// bodyMatcher is an interface for validating an actual HTTP response body
+// against a predefined expectation.
+type bodyMatcher interface {
+	Match(actualBody []byte) error
+}
+
+// jsonSchemaMatcher implements bodyMatcher for JSON schema validation.
+type jsonSchemaMatcher struct {
+	schema interface{}
+}
+
+func (m *jsonSchemaMatcher) Match(actualBody []byte) error {
+	return json_validator.ValidateJSONSchema(actualBody, m.schema)
+}
+
+// jsonLiteralMatcher implements bodyMatcher for exact JSON content validation.
+type jsonLiteralMatcher struct {
+	expected interface{}
+}
+
+func (m *jsonLiteralMatcher) Match(actualBody []byte) error {
+	expectedBytes, err := json.Marshal(m.expected)
+	if err != nil {
+		return fmt.Errorf("failed to marshal expected JSON body: %w", err)
+	}
+
+	// Use a robust JSON comparison, not just byte equality,
+	// to handle differences in key order or whitespace.
+	return json_validator.CompareJSON(actualBody, expectedBytes)
+}
+
+// Expectation defines the expected outcome of an HTTP request.
 type Expectation struct {
-	t *testing.T // For reporting errors
-
-	expectedStatus  int
-	expectedHeaders http.Header
-	expectedBody    interface{}
-
-	jsonValidator *JSONBodyValidator // The validator instance
+	StatusCode int
+	Headers    http.Header
+	body       bodyMatcher // Use the interface for body validation
 }
 
-// New creates a new Expectation instance.
-func New(t *testing.T) *Expectation {
-	t.Helper()
+// NewExpectation creates a new Expectation instance.
+func NewExpectation() *Expectation {
 	return &Expectation{
-		t:               t,
-		expectedStatus:  http.StatusOK, // Default status
-		expectedHeaders: make(http.Header),
-		jsonValidator:   NewJSONBodyValidator(), // Initialize the new JSON body validator
+		Headers: make(http.Header),
 	}
 }
 
-// WithStatus sets the expected HTTP status code.
-func (e *Expectation) WithStatus(status int) *Expectation {
-	e.expectedStatus = status
+// WithStatusCode sets the expected HTTP status code.
+func (e *Expectation) WithStatusCode(code int) *Expectation {
+	e.StatusCode = code
 	return e
 }
 
-// WithHeader sets an expected header and its value.
+// WithHeader sets an expected HTTP header. Can be called multiple times for different headers.
 func (e *Expectation) WithHeader(key, value string) *Expectation {
-	e.expectedHeaders.Set(key, value)
+	e.Headers.Set(key, value)
 	return e
 }
 
-// WithJSONBody sets the expected JSON body for the response.
-// The schema can be a struct (for basic schema validation via unmarshaling)
-// or a map[string]interface{} (for exact deep comparison).
-// If schema is nil, it asserts that the actual body is empty.
-func (e *Expectation) WithJSONBody(schema interface{}) *Expectation {
-	e.expectedBody = schema
+// WithBodySchema sets the expected JSON body schema. The schema can be
+// a struct with `json` and `validate` tags, or a map[string]interface{}.
+func (e *Expectation) WithBodySchema(schema interface{}) *Expectation {
+	e.body = &jsonSchemaMatcher{schema: schema}
 	return e
 }
 
-// Assert compares the actual HTTP response against the defined expectation.
-// It reports failures using testing.T.Errorf.
-func (e *Expectation) Assert(actual *http.Response) {
-	e.t.Helper()
+// WithJSONBody sets the exact expected JSON body. The input can be a string,
+// a struct, or a map[string]interface{}. It will be marshaled to JSON
+// and then compared structurally with the actual response body.
+func (e *Expectation) WithJSONBody(expectedJSON interface{}) *Expectation {
+	e.body = &jsonLiteralMatcher{expected: expectedJSON}
+	return e
+}
 
-	// Assert Status
-	if e.expectedStatus != actual.StatusCode {
-		e.t.Errorf("Status code mismatch.\nExpected: %d\nActual: %d", e.expectedStatus, actual.StatusCode)
-	}
-
-	// Assert Headers
-	for key, expectedValues := range e.expectedHeaders {
-		actualValues := actual.Header.Values(key)
-		if len(expectedValues) > 0 && !reflect.DeepEqual(expectedValues, actualValues) {
-			e.t.Errorf("Header '%s' mismatch.\nExpected: %v\nActual: %v", key, expectedValues, actualValues)
-		} else if len(expectedValues) == 0 && len(actualValues) > 0 {
-			e.t.Errorf("Header '%s' not expected, but received: %v", key, actualValues)
-		}
-	}
-
-	// Assert Body
-	// The jsonValidator now handles nil expected body correctly, and closes the body.
-	if err := e.jsonValidator.ValidateJSONBody(actual.Body, e.expectedBody); err != nil {
-		e.t.Errorf("JSON body validation failed: %v", err)
-	}
-
-	// Always close the body after reading, as the validator only reads but doesn't close.
-	if actual.Body != nil {
-		actual.Body.Close()
-	}
+// GetBodyMatcher returns the configured bodyMatcher. This is primarily for internal use
+// by the contract validation mechanism.
+func (e *Expectation) GetBodyMatcher() bodyMatcher {
+	return e.body
 }

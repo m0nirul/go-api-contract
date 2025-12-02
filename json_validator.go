@@ -1,82 +1,88 @@
-package apicontract
+package json_validator
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"reflect"
+	"strings"
+
+	"github.com/xeipuuv/gojsonschema" // Assuming this is used for schema validation
 )
 
-// JSONBodyValidator provides methods to validate JSON bodies against expected schemas.
-type JSONBodyValidator struct{}
+// ValidateJSONSchema validates a JSON byte slice against a provided schema.
+// The schema can be a struct with `json` and `validate` tags, or a map[string]interface{}.
+func ValidateJSONSchema(actualJSON []byte, schema interface{}) error {
+	schemaLoader, err := createSchemaLoader(schema)
+	if err != nil {
+		return fmt.Errorf("failed to create schema loader: %w", err)
+	}
 
-// NewJSONBodyValidator creates a new JSONBodyValidator.
-func NewJSONBodyValidator() *JSONBodyValidator {
-	return &JSONBodyValidator{}
+	documentLoader := gojsonschema.NewBytesLoader(actualJSON)
+
+	result, err := gojsonschema.Validate(schemaLoader, documentLoader)
+	if err != nil {
+		return fmt.Errorf("failed to validate JSON schema: %w", err)
+	}
+
+	if !result.Valid() {
+		var errors []string
+		for _, desc := range result.Errors() {
+			errors = append(errors, desc.String())
+		}
+		return fmt.Errorf("JSON body does not match schema:\n%s", strings.Join(errors, "\n"))
+	}
+
+	return nil
 }
 
-// ValidateJSONBody compares an actual JSON body against an expected schema.
-// The expectedSchema can be a struct (for schema validation via unmarshaling)
-// or a map[string]interface{} (for exact deep comparison).
-// If expectedSchema is nil, it asserts that the actual body is empty.
-func (v *JSONBodyValidator) ValidateJSONBody(actualBody io.Reader, expectedSchema interface{}) error {
-	actualBytes, err := io.ReadAll(actualBody)
-	if err != nil {
-		return fmt.Errorf("failed to read actual body: %w", err)
-	}
-
-	// Case 1: No body expected
-	if expectedSchema == nil {
-		if len(actualBytes) > 0 && !bytes.Equal(bytes.TrimSpace(actualBytes), []byte("null")) {
-			// If no schema is expected, but a non-empty (or non-null) body is present, it's a mismatch
-			return fmt.Errorf("no body expected, but received: %s", string(actualBytes))
+// createSchemaLoader is a helper to convert an interface{} schema definition
+// into a gojsonschema.JSONLoader. This might involve custom logic to
+// generate JSON schema from Go structs or just use the input directly if it's
+// already a schema string/map.
+func createSchemaLoader(schema interface{}) (gojsonschema.JSONLoader, error) {
+	switch s := schema.(type) {
+	case string:
+		return gojsonschema.NewStringLoader(s), nil
+	case []byte:
+		return gojsonschema.NewBytesLoader(s), nil
+	case map[string]interface{}:
+		schemaBytes, err := json.Marshal(s)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal map schema: %w", err)
 		}
-		return nil
-	}
-
-	// Case 2: Schema provided for unmarshaling and comparison
-	expectedType := reflect.TypeOf(expectedSchema)
-	if expectedType.Kind() == reflect.Ptr {
-		expectedType = expectedType.Elem() // Dereference if it's a pointer to a struct/map
-	}
-
-	if expectedType.Kind() == reflect.Struct || (expectedType.Kind() == reflect.Map && expectedType.Key().Kind() == reflect.String) {
-		// Create a new instance of the expected type to unmarshal into
-		target := reflect.New(expectedType).Interface()
-
-		if err := json.Unmarshal(actualBytes, target); err != nil {
-			return fmt.Errorf("failed to unmarshal actual body into expected schema type (%T): %w", expectedSchema, err)
+		return gojsonschema.NewBytesLoader(schemaBytes), nil
+	case reflect.Type: // If schema definition is a Type
+		// TODO: Implement logic to generate JSON schema from reflect.Type
+		// For now, let's assume direct marshallable types or strings.
+		return nil, fmt.Errorf("unsupported schema type: %T, provide a marshaled JSON string/bytes or map", s)
+	default: // Assume it's a struct that can be marshaled to JSON schema
+		schemaBytes, err := json.Marshal(schema)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal schema struct: %w", err)
 		}
+		return gojsonschema.NewBytesLoader(schemaBytes), nil
+	}
+}
 
-		// If it's a map, perform deep comparison with the original expectedSchema
-		if expectedType.Kind() == reflect.Map {
-			var canonicalActual, canonicalExpected interface{}
-			json.Unmarshal(actualBytes, &canonicalActual)       // Re-unmarshal for canonical comparison
-			expectedJSON, _ := json.Marshal(expectedSchema) // Should not error if expectedSchema is valid
-			json.Unmarshal(expectedJSON, &canonicalExpected)
+// CompareJSON performs a structural comparison of two JSON byte slices.
+// It unmarshals both into interfaces and uses deep comparison, ignoring
+// key order in objects and non-significant whitespace.
+func CompareJSON(actualJSON, expectedJSON []byte) error {
+	var actual, expected interface{}
 
-			if !reflect.DeepEqual(canonicalActual, canonicalExpected) {
-				return fmt.Errorf("json body mismatch.\nExpected: %s\nActual: %s", string(expectedJSON), string(actualBytes))
-			}
-		}
-
-		return nil
+	if err := json.Unmarshal(actualJSON, &actual); err != nil {
+		return fmt.Errorf("failed to unmarshal actual JSON: %w", err)
+	}
+	if err := json.Unmarshal(expectedJSON, &expected); err != nil {
+		return fmt.Errorf("failed to unmarshal expected JSON: %w", err)
 	}
 
-	// Fallback: Treat expectedSchema as literal JSON value
-	// Marshal expectedSchema and compare canonical JSON representations
-	expectedJSONBytes, err := json.Marshal(expectedSchema)
-	if err != nil {
-		return fmt.Errorf("failed to marshal expected schema for comparison: %w", err)
-	}
-
-	var canonicalActual, canonicalExpected interface{}
-	json.Unmarshal(actualBytes, &canonicalActual)
-	json.Unmarshal(expectedJSONBytes, &canonicalExpected)
-
-	if !reflect.DeepEqual(canonicalActual, canonicalExpected) {
-		return fmt.Errorf("json body mismatch.\nExpected: %s\nActual: %s", string(expectedJSONBytes), string(actualBytes))
+	if !reflect.DeepEqual(actual, expected) {
+		// For better error reporting, re-marshal and pretty print
+		prettyActual, _ := json.MarshalIndent(actual, "", "  ")
+		prettyExpected, _ := json.MarshalIndent(expected, "", "  ")
+		return fmt.Errorf("JSON bodies do not match.\nExpected:\n%s\nActual:\n%s", prettyExpected, prettyActual)
 	}
 
 	return nil
